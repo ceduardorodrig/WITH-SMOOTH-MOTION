@@ -23,11 +23,51 @@ fn log_msg(msg: &str) {
     }
 }
 
-fn get_direct_scanout() -> Option<u8> {
-    if env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compositor {
+    Hyprland,
+    Umbriel,
+    None,
+}
+
+fn detect_compositor() -> Compositor {
+    if env::var("UMBRIEL_SOCKET").is_ok() {
+        Compositor::Umbriel
+    } else if env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
+        Compositor::Hyprland
+    } else {
+        Compositor::None
+    }
+}
+
+fn get_umbriel_outputs() -> Vec<String> {
+    let Ok(output) = Command::new("umbriel").arg("outputs").output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(char::is_whitespace))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_string))
+        .collect()
+}
+
+fn get_umbriel_scanout(out: &str) -> Option<bool> {
+    let key = format!("output.{}.direct_scanout", out);
+    let output = Command::new("umbriel")
+        .args(["config", "get", &key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
         return None;
     }
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
 
+fn get_hyprland_scanout() -> Option<u8> {
     let output = Command::new("hyprctl")
         .args(["getoption", "render:direct_scanout"])
         .output()
@@ -46,13 +86,106 @@ fn get_direct_scanout() -> Option<u8> {
     None
 }
 
-fn set_direct_scanout(val: u8) {
-    if env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
-        let code = format!("hl.config({{ render = {{ direct_scanout = {} }} }})", val);
-        let _ = Command::new("hyprctl")
-            .args(["eval", &code])
-            .output();
-        log_msg(&format!("render:direct_scanout set to {}", val));
+fn set_hyprland_scanout(val: u8) {
+    let code = format!("hl.config({{ render = {{ direct_scanout = {} }} }})", val);
+    let _ = Command::new("hyprctl").args(["eval", &code]).output();
+    log_msg(&format!("Hyprland render:direct_scanout set to {}", val));
+}
+
+fn set_umbriel_scanout(outputs: &[String], val: Option<bool>) {
+    for out in outputs {
+        let key = format!("output.{}.direct_scanout", out);
+        match val {
+            Some(b) => {
+                let _ = Command::new("umbriel")
+                    .args(["config", "set", &key, if b { "true" } else { "false" }])
+                    .output();
+                log_msg(&format!("Umbriel {} set to {}", key, b));
+            }
+            None => {
+                let _ = Command::new("umbriel")
+                    .args(["config", "unset", &key])
+                    .output();
+                log_msg(&format!("Umbriel {} unset (restored default)", key));
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum OriginalScanout {
+    Hyprland(u8),
+    Umbriel(Vec<(String, Option<bool>)>),
+    None,
+}
+
+impl OriginalScanout {
+    fn capture(compositor: Compositor) -> Self {
+        match compositor {
+            Compositor::Hyprland => Self::Hyprland(get_hyprland_scanout().unwrap_or(2)),
+            Compositor::Umbriel => {
+                let states = get_umbriel_outputs()
+                    .into_iter()
+                    .map(|out| {
+                        let orig = get_umbriel_scanout(&out);
+                        (out, orig)
+                    })
+                    .collect();
+                Self::Umbriel(states)
+            }
+            Compositor::None => Self::None,
+        }
+    }
+
+    fn disable(&self) {
+        match self {
+            Self::Hyprland(_) => set_hyprland_scanout(0),
+            Self::Umbriel(states) => {
+                let outs: Vec<String> = states.iter().map(|(o, _)| o.clone()).collect();
+                set_umbriel_scanout(&outs, Some(false));
+            }
+            Self::None => {}
+        }
+    }
+
+    fn restore(&self) {
+        match self {
+            Self::Hyprland(val) => set_hyprland_scanout(*val),
+            Self::Umbriel(states) => {
+                for (out, orig) in states {
+                    set_umbriel_scanout(std::slice::from_ref(out), *orig);
+                }
+            }
+            Self::None => {}
+        }
+    }
+
+    fn enforce_disabled_if_reverted(&self) {
+        match self {
+            Self::Hyprland(_) => {
+                if let Some(val) = get_hyprland_scanout() {
+                    if val != 0 {
+                        log_msg(&format!(
+                            "Watchdog detected Hyprland scanout reverted to {}. Re-applying 0...",
+                            val
+                        ));
+                        set_hyprland_scanout(0);
+                    }
+                }
+            }
+            Self::Umbriel(states) => {
+                for (out, _) in states {
+                    if get_umbriel_scanout(out) != Some(false) {
+                        log_msg(&format!(
+                            "Watchdog detected Umbriel {} reverted. Re-applying false...",
+                            out
+                        ));
+                        set_umbriel_scanout(std::slice::from_ref(out), Some(false));
+                    }
+                }
+            }
+            Self::None => {}
+        }
     }
 }
 
@@ -77,17 +210,14 @@ fn clear_active() {
 }
 
 struct ScanoutGuard {
-    original_scanout: u8,
+    original: OriginalScanout,
 }
 
 impl Drop for ScanoutGuard {
     fn drop(&mut self) {
         clear_active();
-        set_direct_scanout(self.original_scanout);
-        log_msg(&format!(
-            "ScanoutGuard drop: scanout restored to user default ({}) and active indicator removed",
-            self.original_scanout
-        ));
+        self.original.restore();
+        log_msg("ScanoutGuard drop: scanout restored and active indicator removed");
     }
 }
 
@@ -98,45 +228,38 @@ fn main() {
         process::exit(1);
     }
 
-    let original_scanout = get_direct_scanout().unwrap_or(2);
-    log_msg(&format!(
-        "Starting command with Smooth Motion: {:?} (user default scanout: {})",
-        args, original_scanout
-    ));
+    let compositor = detect_compositor();
+    let original = OriginalScanout::capture(compositor);
+    log_msg(&format!("Starting command with Smooth Motion: {:?}", args));
 
     // Install panic hook to ensure active indicator is cleaned up and original scanout restored
+    let panic_restore = original.clone();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         clear_active();
-        set_direct_scanout(original_scanout);
-        log_msg(&format!(
-            "Panic caught: restored scanout to user default ({}) and removed active indicator",
-            original_scanout
-        ));
+        panic_restore.restore();
+        log_msg("Panic caught: restored scanout and removed active indicator");
         default_hook(panic_info);
     }));
 
     let my_pid = process::id();
     mark_active(&[my_pid]);
-    set_direct_scanout(0);
-    let _guard = ScanoutGuard { original_scanout };
+    original.disable();
+    let _guard = ScanoutGuard {
+        original: original.clone(),
+    };
 
     let is_running = Arc::new(AtomicBool::new(true));
     let running_watchdog = Arc::clone(&is_running);
 
-    // 2. Watchdog: monitors every 2s whether direct_scanout was reset by workspace switch or Hyprland reload
+    // 2. Watchdog: monitors every 2s whether direct_scanout was reset by workspace switch or reload
     thread::spawn(move || {
         while running_watchdog.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_secs(2));
             if !running_watchdog.load(Ordering::Relaxed) {
                 break;
             }
-            if let Some(val) = get_direct_scanout() {
-                if val != 0 {
-                    log_msg(&format!("Watchdog detected scanout reverted to {}. Re-applying 0...", val));
-                    set_direct_scanout(0);
-                }
-            }
+            original.enforce_disabled_if_reverted();
         }
     });
 
